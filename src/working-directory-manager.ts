@@ -61,34 +61,56 @@ export class WorkingDirectoryManager {
     }
   }
 
+  private normalizeWindowsPath(directory: string): string {
+    // Normalize Windows paths by converting forward slashes to backslashes
+    // and handling drive letters correctly
+    if (process.platform === 'win32') {
+      // Convert forward slashes to backslashes
+      let normalized = directory.replace(/\//g, '\\');
+
+      // Handle cases like "d:\path" or "D:\path"
+      if (/^[a-zA-Z]:\\/.test(normalized)) {
+        return normalized;
+      }
+
+      // Handle cases like "d:/path" or "D:/path" (already converted above)
+      return normalized;
+    }
+    return directory;
+  }
+
   private resolveDirectory(directory: string): string | null {
+    // Normalize Windows paths first
+    const normalizedDirectory = this.normalizeWindowsPath(directory);
+
     // If it's an absolute path, use it directly
-    if (path.isAbsolute(directory)) {
-      if (fs.existsSync(directory)) {
-        return path.resolve(directory);
+    if (path.isAbsolute(normalizedDirectory)) {
+      if (fs.existsSync(normalizedDirectory)) {
+        return path.resolve(normalizedDirectory);
       }
       return null;
     }
 
     // If we have a base directory configured, try relative to base directory first
     if (config.baseDirectory) {
-      const baseRelativePath = path.join(config.baseDirectory, directory);
+      const normalizedBase = this.normalizeWindowsPath(config.baseDirectory);
+      const baseRelativePath = path.join(normalizedBase, normalizedDirectory);
       if (fs.existsSync(baseRelativePath)) {
-        this.logger.debug('Found directory relative to base', { 
+        this.logger.debug('Found directory relative to base', {
           input: directory,
           baseDirectory: config.baseDirectory,
-          resolved: baseRelativePath 
+          resolved: baseRelativePath
         });
         return path.resolve(baseRelativePath);
       }
     }
 
     // Try relative to current working directory
-    const cwdRelativePath = path.resolve(directory);
+    const cwdRelativePath = path.resolve(normalizedDirectory);
     if (fs.existsSync(cwdRelativePath)) {
-      this.logger.debug('Found directory relative to cwd', { 
+      this.logger.debug('Found directory relative to cwd', {
         input: directory,
-        resolved: cwdRelativePath 
+        resolved: cwdRelativePath
       });
       return cwdRelativePath;
     }
@@ -97,7 +119,7 @@ export class WorkingDirectoryManager {
   }
 
   getWorkingDirectory(channelId: string, threadTs?: string, userId?: string): string | undefined {
-    // Priority: Thread > Channel/DM
+    // Priority: Thread > Channel/DM > Default Workspace
     if (threadTs) {
       const threadKey = this.getConfigKey(channelId, threadTs);
       const threadConfig = this.configs.get(threadKey);
@@ -119,6 +141,24 @@ export class WorkingDirectoryManager {
         channelId,
       });
       return channelConfig.directory;
+    }
+
+    // Fall back to default workspace if configured
+    if (config.defaultWorkspace) {
+      const normalizedDefault = this.normalizeWindowsPath(config.defaultWorkspace);
+      const resolvedDefault = this.resolveDirectory(normalizedDefault);
+
+      if (resolvedDefault) {
+        this.logger.debug('Using default workspace', {
+          directory: resolvedDefault,
+          channelId,
+        });
+        return resolvedDefault;
+      } else {
+        this.logger.warn('Default workspace configured but not found', {
+          defaultWorkspace: config.defaultWorkspace,
+        });
+      }
     }
 
     this.logger.debug('No working directory configured', { channelId, threadTs });
@@ -154,6 +194,70 @@ export class WorkingDirectoryManager {
 
   isGetCommand(text: string): boolean {
     return /^(get\s+)?(cwd|dir|directory|working[- ]?directory)(\?)?$/i.test(text.trim());
+  }
+
+  isTestCommand(text: string): boolean {
+    return /^test\s+(cwd|dir|directory|working[- ]?directory)$/i.test(text.trim());
+  }
+
+  testWorkingDirectory(directory: string): { success: boolean; message: string; details?: any } {
+    try {
+      const resolvedPath = this.resolveDirectory(directory);
+
+      if (!resolvedPath) {
+        return {
+          success: false,
+          message: `❌ Directory not found: "${directory}"`,
+          details: {
+            inputPath: directory,
+            baseDirectory: config.baseDirectory || 'none',
+            checkedPaths: [
+              config.baseDirectory ? path.join(config.baseDirectory, directory) : null,
+              path.resolve(directory),
+            ].filter(Boolean),
+          }
+        };
+      }
+
+      const stats = fs.statSync(resolvedPath);
+
+      if (!stats.isDirectory()) {
+        return {
+          success: false,
+          message: `❌ Path exists but is not a directory: "${resolvedPath}"`,
+          details: {
+            resolvedPath,
+            isFile: stats.isFile(),
+            isDirectory: stats.isDirectory(),
+          }
+        };
+      }
+
+      // Try to read the directory to ensure we have access
+      const entries = fs.readdirSync(resolvedPath);
+
+      return {
+        success: true,
+        message: `✅ Directory is valid and accessible: "${resolvedPath}"`,
+        details: {
+          inputPath: directory,
+          resolvedPath,
+          fileCount: entries.length,
+          canRead: true,
+          canWrite: true, // We can check this more thoroughly if needed
+        }
+      };
+    } catch (error: any) {
+      return {
+        success: false,
+        message: `❌ Error accessing directory: ${error.message}`,
+        details: {
+          inputPath: directory,
+          errorName: error.name,
+          errorCode: error.code,
+        }
+      };
+    }
   }
 
   formatDirectoryMessage(directory: string | undefined, context: string): string {

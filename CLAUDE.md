@@ -24,11 +24,13 @@ The bot allows users to interact with Claude Code through Slack, providing real-
 ### Key Features
 
 #### 1. Working Directory Management
-- **Base Directory Support**: Configure a base directory (e.g., `/Users/username/Code/`) to use short project names
-- **Channel Defaults**: Each channel gets a default working directory when the bot is first added
+- **Default Workspace**: Configure a global default workspace that's used when no specific directory is set (no `cwd` command required!)
+- **Windows Path Support**: Fully supports Windows paths (e.g., `d:\projects\myapp` or `d:/projects/myapp`)
+- **Base Directory Support**: Configure a base directory (e.g., `/Users/username/Code/` or `C:\Users\username\Code\`) to use short project names
+- **Channel Defaults**: Each channel can have a default working directory that overrides the global default
 - **Thread Overrides**: Individual threads can override the channel default by mentioning the bot
-- **Hierarchy**: Thread-specific > Channel default > DM-specific
-- **Smart Resolution**: Supports both relative paths (`cwd project-name`) and absolute paths
+- **Hierarchy**: Thread-specific > Channel default > Default Workspace
+- **Smart Resolution**: Supports both relative paths (`cwd project-name`) and absolute paths with automatic Windows path normalization
 
 #### 2. Real-Time Task Tracking
 - **Todo Lists**: Displays Claude's planning process as formatted task lists in Slack
@@ -80,7 +82,26 @@ ANTHROPIC_API_KEY=your-anthropic-api-key
 
 ### Optional Variables
 ```env
+# Claude Model Selection (2025)
+# Available models:
+# - claude-haiku-4-5-20251001 (Haiku 4.5 - Fast, efficient, best value, recommended)
+# - claude-sonnet-4-5-20250929 (Sonnet 4.5 - Most capable coding performance)
+# - claude-sonnet-4-20250514 (Sonnet 4 - Balanced performance)
+# - claude-opus-4-1-20250805 (Opus 4.1 - Premium tier with highest capability)
+# - claude-opus-4-20250514 (Opus 4 - High capability)
+CLAUDE_MODEL=claude-haiku-4-5-20251001
+
 # Working Directory Configuration
+
+# Default Workspace: Global fallback directory used when no channel/thread-specific directory is set
+# With this configured, the bot works immediately without requiring 'cwd' commands
+# Windows paths are fully supported (e.g., d:\projects\myapp or d:/projects/myapp)
+DEFAULT_WORKSPACE=d:\claude-code-slack-bot
+# Or on Unix/Mac: DEFAULT_WORKSPACE=/Users/username/Code/my-project
+
+# Base Directory: Used as base for relative paths in 'cwd' commands
+# Example: BASE_DIRECTORY=/Users/username/Code/
+# Or on Windows: BASE_DIRECTORY=C:\Users\username\Code\
 BASE_DIRECTORY=/Users/username/Code/
 
 # Third-party API Providers
@@ -116,11 +137,34 @@ The bot uses Socket Mode for real-time event handling, requiring an app-level to
 ## Usage Patterns
 
 ### Channel Setup
+
+#### With Default Workspace (Recommended)
+```
+1. Set DEFAULT_WORKSPACE in .env file (e.g., DEFAULT_WORKSPACE=d:\projects\myapp)
+2. Add bot to channel
+3. Bot is ready to use immediately!
+4. Start using: `@ClaudeBot help me with authentication`
+5. Optional: Override with channel-specific directory: `cwd /path/to/another/project`
+```
+
+#### Without Default Workspace
 ```
 1. Add bot to channel
 2. Bot sends welcome message asking for working directory
-3. Set default: `cwd project-name` or `cwd /absolute/path`
+3. Set channel default: `cwd project-name` or `cwd /absolute/path`
 4. Start using: `@ClaudeBot help me with authentication`
+```
+
+#### Windows Path Examples
+```
+# All these formats work on Windows:
+cwd d:\projects\myapp
+cwd d:/projects/myapp
+cwd D:\Projects\MyApp
+cwd \\network\share\project
+
+# Using BASE_DIRECTORY (if BASE_DIRECTORY=C:\Code\):
+cwd myproject  # Resolves to C:\Code\myproject
 ```
 
 ### Thread Overrides

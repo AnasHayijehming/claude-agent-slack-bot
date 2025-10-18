@@ -1,13 +1,16 @@
-import { App } from '@slack/bolt';
+import pkg from '@slack/bolt';
+const { App } = pkg;
+import type { App as AppType } from '@slack/bolt';
 import { ClaudeHandler } from './claude-handler';
-import { SDKMessage } from '@anthropic-ai/claude-code';
+import { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { Logger } from './logger';
 import { WorkingDirectoryManager } from './working-directory-manager';
 import { FileHandler, ProcessedFile } from './file-handler';
-import { TodoManager, Todo } from './todo-manager';
 import { McpManager } from './mcp-manager';
-import { permissionServer } from './permission-mcp-server';
+import { PermissionHandler } from './permission-handler';
+import { ThaiContextAnalyzer } from './thai-context';
 import { config } from './config';
+import * as fs from 'fs';
 
 interface MessageEvent {
   user: string;
@@ -27,37 +30,92 @@ interface MessageEvent {
 }
 
 export class SlackHandler {
-  private app: App;
+  private app: AppType;
   private claudeHandler: ClaudeHandler;
   private activeControllers: Map<string, AbortController> = new Map();
   private logger = new Logger('SlackHandler');
   private workingDirManager: WorkingDirectoryManager;
   private fileHandler: FileHandler;
-  private todoManager: TodoManager;
   private mcpManager: McpManager;
-  private todoMessages: Map<string, string> = new Map(); // sessionKey -> messageTs
+  private permissionHandler: PermissionHandler;
   private originalMessages: Map<string, { channel: string; ts: string }> = new Map(); // sessionKey -> original message info
   private currentReactions: Map<string, string> = new Map(); // sessionKey -> current emoji
   private botUserId: string | null = null;
 
-  constructor(app: App, claudeHandler: ClaudeHandler, mcpManager: McpManager) {
+  constructor(app: AppType, claudeHandler: ClaudeHandler, mcpManager: McpManager) {
     this.app = app;
     this.claudeHandler = claudeHandler;
     this.mcpManager = mcpManager;
     this.workingDirManager = new WorkingDirectoryManager();
     this.fileHandler = new FileHandler();
-    this.todoManager = new TodoManager();
+    this.permissionHandler = new PermissionHandler(app);
   }
 
-  async handleMessage(event: MessageEvent, say: any) {
+  async handleMessage(event: MessageEvent, say: any, isMention: boolean = false) {
     const { user, channel, thread_ts, ts, text, files } = event;
-    
+
+    // Check if text exists for further processing
+    const messageText = text?.trim() || '';
+
+    // Get session info early (used throughout)
+    const sessionKey = this.claudeHandler.getSessionKey(user, channel, thread_ts || ts);
+    let session = this.claudeHandler.getSession(user, channel, thread_ts || ts);
+
+    // Check for stop command first
+    if (messageText && ThaiContextAnalyzer.isStopCommand(messageText)) {
+      if (session) {
+        session.silentMode = true;
+        this.logger.info('Silent mode activated', { sessionKey, by: user });
+      }
+
+      await say({
+        text: '🤫 รับทราบครับ จะไม่ตอบในชุดข้อความนี้ (ถ้าต้องการให้ตอบอีก ให้ mention ฉันใหม่)',
+        thread_ts: thread_ts || ts,
+      });
+      return;
+    }
+
+    // Check if session is in silent mode
+    if (session?.silentMode && !isMention) {
+      this.logger.debug('Ignoring message - session in silent mode', { sessionKey });
+      return;
+    }
+
+    // If mentioned, clear silent mode
+    if (isMention && session?.silentMode) {
+      session.silentMode = false;
+      this.logger.info('Silent mode deactivated by mention', { sessionKey });
+    }
+
+    // Check for simple messages that deserve quick response
+    if (messageText && ThaiContextAnalyzer.isSimpleMessage(messageText)) {
+      const quickResponse = ThaiContextAnalyzer.getQuickResponse(messageText);
+      if (quickResponse) {
+        await say({
+          text: quickResponse,
+          thread_ts: thread_ts || ts,
+        });
+        return;
+      }
+    }
+
+    // Ignore acknowledgments and casual conversation (unless explicitly mentioned)
+    if (!isMention && messageText) {
+      if (ThaiContextAnalyzer.isAcknowledgment(messageText) ||
+          ThaiContextAnalyzer.isCasualConversation(messageText)) {
+        this.logger.debug('Ignoring casual/acknowledgment message', {
+          text: messageText.substring(0, 50)
+        });
+        return;
+      }
+    }
+
     // Process any attached files
     let processedFiles: ProcessedFile[] = [];
     if (files && files.length > 0) {
       this.logger.info('Processing uploaded files', { count: files.length });
       processedFiles = await this.fileHandler.downloadAndProcessFiles(files);
-      
+
       if (processedFiles.length > 0) {
         await say({
           text: `📎 Processing ${processedFiles.length} file(s): ${processedFiles.map(f => f.name).join(', ')}`,
@@ -67,7 +125,7 @@ export class SlackHandler {
     }
 
     // If no text and no files, nothing to process
-    if (!text && processedFiles.length === 0) return;
+    if (!messageText && processedFiles.length === 0) return;
 
     this.logger.debug('Received message from Slack', {
       user,
@@ -113,9 +171,40 @@ export class SlackHandler {
         isDM ? user : undefined
       );
       const context = thread_ts ? 'this thread' : (isDM ? 'this conversation' : 'this channel');
-      
+
       await say({
         text: this.workingDirManager.formatDirectoryMessage(directory, context),
+        thread_ts: thread_ts || ts,
+      });
+      return;
+    }
+
+    // Check if this is a test directory command (only if there's text)
+    if (text && this.workingDirManager.isTestCommand(text)) {
+      const isDM = channel.startsWith('D');
+      const directory = this.workingDirManager.getWorkingDirectory(
+        channel,
+        thread_ts,
+        isDM ? user : undefined
+      );
+
+      if (!directory) {
+        await say({
+          text: '⚠️ No working directory is configured to test. Please set one first using `cwd /path/to/directory`.',
+          thread_ts: thread_ts || ts,
+        });
+        return;
+      }
+
+      const testResult = this.workingDirManager.testWorkingDirectory(directory);
+      let responseMessage = testResult.message;
+
+      if (testResult.details) {
+        responseMessage += '\n\n```json\n' + JSON.stringify(testResult.details, null, 2) + '\n```';
+      }
+
+      await say({
+        text: responseMessage,
         thread_ts: thread_ts || ts,
       });
       return;
@@ -155,44 +244,45 @@ export class SlackHandler {
       isDM ? user : undefined
     );
 
-    // Working directory is always required
+    // Working directory is required only if no default workspace is configured
     if (!workingDirectory) {
-      let errorMessage = `⚠️ No working directory set. `;
-      
-      if (!isDM && !this.workingDirManager.hasChannelWorkingDirectory(channel)) {
-        // No channel default set
-        errorMessage += `Please set a default working directory for this channel first using:\n`;
-        if (config.baseDirectory) {
-          errorMessage += `\`cwd project-name\` or \`cwd /absolute/path\`\n\n`;
-          errorMessage += `Base directory: \`${config.baseDirectory}\``;
+      // Only show error if there's no default workspace configured
+      if (!config.defaultWorkspace) {
+        let errorMessage = `⚠️ No working directory set. `;
+
+        if (!isDM && !this.workingDirManager.hasChannelWorkingDirectory(channel)) {
+          // No channel default set
+          errorMessage += `Please set a default working directory for this channel first using:\n`;
+          if (config.baseDirectory) {
+            errorMessage += `\`cwd project-name\` or \`cwd /absolute/path\`\n\n`;
+            errorMessage += `Base directory: \`${config.baseDirectory}\``;
+          } else {
+            errorMessage += `\`cwd /path/to/directory\``;
+          }
+        } else if (thread_ts) {
+          // In thread but no thread-specific directory
+          errorMessage += `You can set a thread-specific working directory using:\n`;
+          if (config.baseDirectory) {
+            errorMessage += `\`@claudebot cwd project-name\` or \`@claudebot cwd /absolute/path\``;
+          } else {
+            errorMessage += `\`@claudebot cwd /path/to/directory\``;
+          }
         } else {
-          errorMessage += `\`cwd /path/to/directory\``;
+          errorMessage += `Please set one first using:\n\`cwd /path/to/directory\``;
         }
-      } else if (thread_ts) {
-        // In thread but no thread-specific directory
-        errorMessage += `You can set a thread-specific working directory using:\n`;
-        if (config.baseDirectory) {
-          errorMessage += `\`@claudebot cwd project-name\` or \`@claudebot cwd /absolute/path\``;
-        } else {
-          errorMessage += `\`@claudebot cwd /path/to/directory\``;
-        }
-      } else {
-        errorMessage += `Please set one first using:\n\`cwd /path/to/directory\``;
+
+        await say({
+          text: errorMessage,
+          thread_ts: thread_ts || ts,
+        });
+        return;
       }
-      
-      await say({
-        text: errorMessage,
-        thread_ts: thread_ts || ts,
-      });
-      return;
     }
 
-    const sessionKey = this.claudeHandler.getSessionKey(user, channel, thread_ts || ts);
-    
     // Store the original message info for status reactions
     const originalMessageTs = thread_ts || ts;
     this.originalMessages.set(sessionKey, { channel, ts: originalMessageTs });
-    
+
     // Cancel any existing request for this conversation
     const existingController = this.activeControllers.get(sessionKey);
     if (existingController) {
@@ -203,10 +293,24 @@ export class SlackHandler {
     const abortController = new AbortController();
     this.activeControllers.set(sessionKey, abortController);
 
-    let session = this.claudeHandler.getSession(user, channel, thread_ts || ts);
+    // Determine if this is a thread-based fork scenario
+    const shouldFork = thread_ts && !isDM;
+    const channelSessionKey = shouldFork ? this.claudeHandler.getSessionKey(user, channel) : null;
+    const channelSession = channelSessionKey ? this.claudeHandler.getSession(user, channel) : null;
+
+    // Get or create session
     if (!session) {
-      this.logger.debug('Creating new session', { sessionKey });
+      this.logger.debug('Creating new session', { sessionKey, shouldFork, hasChannelSession: !!channelSession });
       session = this.claudeHandler.createSession(user, channel, thread_ts || ts);
+
+      // If we should fork and there's a channel session, mark this as a fork
+      if (shouldFork && channelSession?.sessionId) {
+        session.parentSessionId = channelSession.sessionId;
+        this.logger.info('Creating forked session from channel conversation', {
+          threadSession: session.sessionId,
+          parentSession: channelSession.sessionId,
+        });
+      }
     } else {
       this.logger.debug('Using existing session', { sessionKey, sessionId: session.sessionId });
     }
@@ -220,8 +324,24 @@ export class SlackHandler {
         ? await this.fileHandler.formatFilePrompt(processedFiles, text || '')
         : text || '';
 
-      this.logger.info('Sending query to Claude Code SDK', { 
-        prompt: finalPrompt.substring(0, 200) + (finalPrompt.length > 200 ? '...' : ''), 
+      // Verify working directory exists and is accessible before calling Claude Agent
+      try {
+        if (workingDirectory) {
+          const stats = fs.statSync(workingDirectory);
+          if (!stats.isDirectory()) {
+            throw new Error(`Path is not a directory: ${workingDirectory}`);
+          }
+        }
+      } catch (error: any) {
+        this.logger.error('Working directory validation failed', {
+          workingDirectory,
+          error: error.message
+        });
+        throw new Error(`Working directory is not accessible: ${workingDirectory}. ${error.message}`);
+      }
+
+      this.logger.info('Sending query to Claude Agent SDK', {
+        prompt: finalPrompt.substring(0, 200) + (finalPrompt.length > 200 ? '...' : ''),
         sessionId: session.sessionId,
         workingDirectory,
         fileCount: processedFiles.length,
@@ -235,90 +355,38 @@ export class SlackHandler {
       statusMessageTs = statusResult.ts;
 
       // Add thinking reaction to original message (but don't spam if already set)
-      await this.updateMessageReaction(sessionKey, '🤔');
-      
+      await this.updateMessageReaction(sessionKey, 'thinking_face');
+
       // Create Slack context for permission prompts
       const slackContext = {
         channel,
         threadTs: thread_ts,
         user
       };
-      
-      for await (const message of this.claudeHandler.streamQuery(finalPrompt, session, abortController, workingDirectory, slackContext)) {
+
+      // Create canUseTool callback for permission handling
+      const canUseTool = this.permissionHandler.createCanUseToolCallback(slackContext);
+
+      for await (const message of this.claudeHandler.streamQuery(finalPrompt, session, abortController, workingDirectory, slackContext, canUseTool)) {
         if (abortController.signal.aborted) break;
 
         this.logger.debug('Received message from Claude SDK', {
           type: message.type,
           subtype: (message as any).subtype,
-          message: message,
         });
 
-        if (message.type === 'assistant') {
-          // Check if this is a tool use message
-          const hasToolUse = message.message.content?.some((part: any) => part.type === 'tool_use');
-          
-          if (hasToolUse) {
-            // Update status to show working
-            if (statusMessageTs) {
-              await this.app.client.chat.update({
-                channel,
-                ts: statusMessageTs,
-                text: '⚙️ *Working...*',
-              });
-            }
-
-            // Update reaction to show working
-            await this.updateMessageReaction(sessionKey, '⚙️');
-
-            // Check for TodoWrite tool and handle it specially
-            const todoTool = message.message.content?.find((part: any) => 
-              part.type === 'tool_use' && part.name === 'TodoWrite'
-            );
-
-            if (todoTool) {
-              await this.handleTodoUpdate(todoTool.input, sessionKey, session?.sessionId, channel, thread_ts || ts, say);
-            }
-
-            // For other tool use messages, format them immediately as new messages
-            const toolContent = this.formatToolUse(message.message.content);
-            if (toolContent) { // Only send if there's content (TodoWrite returns empty string)
-              await say({
-                text: toolContent,
-                thread_ts: thread_ts || ts,
-              });
-            }
-          } else {
-            // Handle regular text content
-            const content = this.extractTextContent(message);
-            if (content) {
-              currentMessages.push(content);
-              
-              // Send each new piece of content as a separate message
-              const formatted = this.formatMessage(content, false);
-              await say({
-                text: formatted,
-                thread_ts: thread_ts || ts,
-              });
-            }
-          }
+        // Handle different message types according to SDK documentation
+        if (message.type === 'system') {
+          await this.handleSystemMessage(message, say, channel, thread_ts || ts, statusMessageTs);
+        } else if (message.type === 'assistant') {
+          await this.handleAssistantMessage(message, say, channel, thread_ts || ts, sessionKey, statusMessageTs, currentMessages);
         } else if (message.type === 'result') {
-          this.logger.info('Received result from Claude SDK', {
-            subtype: message.subtype,
-            hasResult: message.subtype === 'success' && !!(message as any).result,
-            totalCost: (message as any).total_cost_usd,
-            duration: (message as any).duration_ms,
-          });
-          
-          if (message.subtype === 'success' && (message as any).result) {
-            const finalResult = (message as any).result;
-            if (finalResult && !currentMessages.includes(finalResult)) {
-              const formatted = this.formatMessage(finalResult, true);
-              await say({
-                text: formatted,
-                thread_ts: thread_ts || ts,
-              });
-            }
-          }
+          await this.handleResultMessage(message, say, channel, thread_ts || ts, currentMessages);
+        } else if (message.type === 'stream_event') {
+          // Handle stream events (may include tool_call, tool_result, error as subtypes)
+          await this.handleStreamEvent(message, say, channel, thread_ts || ts);
+        } else {
+          this.logger.debug('Unknown message type', { type: message.type, message });
         }
       }
 
@@ -332,7 +400,7 @@ export class SlackHandler {
       }
 
       // Update reaction to show completion
-      await this.updateMessageReaction(sessionKey, '✅');
+      await this.updateMessageReaction(sessionKey, 'white_check_mark');
 
       this.logger.info('Completed processing message', {
         sessionKey,
@@ -357,7 +425,7 @@ export class SlackHandler {
         }
 
         // Update reaction to show error
-        await this.updateMessageReaction(sessionKey, '❌');
+        await this.updateMessageReaction(sessionKey, 'x');
         
         await say({
           text: `Error: ${error.message || 'Something went wrong'}`,
@@ -376,7 +444,7 @@ export class SlackHandler {
         }
 
         // Update reaction to show cancellation
-        await this.updateMessageReaction(sessionKey, '⏹️');
+        await this.updateMessageReaction(sessionKey, 'stop_button');
       }
 
       // Clean up temporary files in case of error too
@@ -385,17 +453,145 @@ export class SlackHandler {
       }
     } finally {
       this.activeControllers.delete(sessionKey);
-      
-      // Clean up todo tracking if session ended
+
+      // Clean up session tracking after some time
       if (session?.sessionId) {
-        // Don't immediately clean up - keep todos visible for a while
         setTimeout(() => {
-          this.todoManager.cleanupSession(session.sessionId!);
-          this.todoMessages.delete(sessionKey);
           this.originalMessages.delete(sessionKey);
           this.currentReactions.delete(sessionKey);
         }, 5 * 60 * 1000); // 5 minutes
       }
+    }
+  }
+
+  /**
+   * Handle system messages (init, completion, subagent lifecycle)
+   */
+  private async handleSystemMessage(message: any, say: any, channel: string, threadTs: string, statusMessageTs?: string): Promise<void> {
+    const subtype = message.subtype;
+
+    if (subtype === 'init') {
+      this.logger.info('Session initialized', {
+        sessionId: message.session_id,
+        model: message.model,
+        tools: message.tools?.length || 0,
+      });
+    } else if (subtype === 'subagent_start') {
+      // Notify when a subagent starts
+      await say({
+        text: `🤖 *Starting specialized agent:* ${message.agent_name}`,
+        thread_ts: threadTs,
+      });
+      this.logger.info('Subagent started', { agentName: message.agent_name });
+    } else if (subtype === 'subagent_end') {
+      // Notify when a subagent completes
+      await say({
+        text: `✅ *Completed agent:* ${message.agent_name}`,
+        thread_ts: threadTs,
+      });
+      this.logger.info('Subagent completed', { agentName: message.agent_name });
+    } else if (subtype === 'completion') {
+      this.logger.info('Task completion event received');
+    }
+  }
+
+  /**
+   * Handle assistant messages (text and tool use)
+   */
+  private async handleAssistantMessage(
+    message: any,
+    say: any,
+    channel: string,
+    threadTs: string,
+    sessionKey: string,
+    statusMessageTs: string | undefined,
+    currentMessages: string[]
+  ): Promise<void> {
+    // Check if this is a tool use message
+    const hasToolUse = message.message.content?.some((part: any) => part.type === 'tool_use');
+
+    if (hasToolUse) {
+      // Update status to show working
+      if (statusMessageTs) {
+        await this.app.client.chat.update({
+          channel,
+          ts: statusMessageTs,
+          text: '⚙️ *Working...*',
+        });
+      }
+
+      // Update reaction to show working
+      await this.updateMessageReaction(sessionKey, 'gear');
+
+      // Format and send tool use messages
+      const toolContent = this.formatToolUse(message.message.content);
+      if (toolContent) {
+        await say({
+          text: toolContent,
+          thread_ts: threadTs,
+        });
+      }
+    } else {
+      // Handle regular text content
+      const content = this.extractTextContent(message);
+      if (content) {
+        currentMessages.push(content);
+
+        // Send each new piece of content as a separate message
+        const formatted = this.formatMessage(content, false);
+        await say({
+          text: formatted,
+          thread_ts: threadTs,
+        });
+      }
+    }
+  }
+
+  /**
+   * Handle result messages (success/failure)
+   */
+  private async handleResultMessage(message: any, say: any, channel: string, threadTs: string, currentMessages: string[]): Promise<void> {
+    this.logger.info('Received result from Claude SDK', {
+      subtype: message.subtype,
+      hasResult: message.subtype === 'success' && !!message.result,
+      totalCost: message.total_cost_usd,
+      duration: message.duration_ms,
+    });
+
+    if (message.subtype === 'success' && message.result) {
+      const finalResult = message.result;
+      if (finalResult && !currentMessages.includes(finalResult)) {
+        const formatted = this.formatMessage(finalResult, true);
+        await say({
+          text: formatted,
+          thread_ts: threadTs,
+        });
+      }
+    } else if (message.subtype === 'error') {
+      // Handle error results
+      await say({
+        text: `❌ *Error:* ${message.error || 'Unknown error occurred'}`,
+        thread_ts: threadTs,
+      });
+    }
+  }
+
+  /**
+   * Handle stream events (tool execution, errors, etc.)
+   */
+  private async handleStreamEvent(message: any, say: any, channel: string, threadTs: string): Promise<void> {
+    const eventType = message.event_type || message.subtype;
+
+    this.logger.debug('Stream event received', { eventType, message });
+
+    // Handle specific stream event types if needed
+    if (eventType === 'tool_execution') {
+      // Could show tool execution progress here
+    } else if (eventType === 'error') {
+      await say({
+        text: `⚠️ *Warning:* ${message.message || 'An issue occurred'}`,
+        thread_ts: threadTs,
+      });
     }
   }
 
@@ -434,8 +630,9 @@ export class SlackHandler {
             parts.push(this.formatBashTool(input));
             break;
           case 'TodoWrite':
-            // Handle TodoWrite separately - don't include in regular tool output
-            return this.handleTodoWrite(input);
+            // TodoWrite is handled internally by Claude Agent SDK for task planning
+            // Don't show it in Slack to avoid duplicate/confusing output
+            break;
           default:
             parts.push(this.formatGenericTool(toolName, input));
         }
@@ -486,87 +683,6 @@ export class SlackHandler {
     return str.substring(0, maxLength) + '...';
   }
 
-  private handleTodoWrite(input: any): string {
-    // TodoWrite tool doesn't produce visible output - handled separately
-    return '';
-  }
-
-  private async handleTodoUpdate(
-    input: any, 
-    sessionKey: string, 
-    sessionId: string | undefined, 
-    channel: string, 
-    threadTs: string, 
-    say: any
-  ): Promise<void> {
-    if (!sessionId || !input.todos) {
-      return;
-    }
-
-    const newTodos: Todo[] = input.todos;
-    const oldTodos = this.todoManager.getTodos(sessionId);
-    
-    // Check if there's a significant change
-    if (this.todoManager.hasSignificantChange(oldTodos, newTodos)) {
-      // Update the todo manager
-      this.todoManager.updateTodos(sessionId, newTodos);
-      
-      // Format the todo list
-      const todoList = this.todoManager.formatTodoList(newTodos);
-      
-      // Check if we already have a todo message for this session
-      const existingTodoMessageTs = this.todoMessages.get(sessionKey);
-      
-      if (existingTodoMessageTs) {
-        // Update existing todo message
-        try {
-          await this.app.client.chat.update({
-            channel,
-            ts: existingTodoMessageTs,
-            text: todoList,
-          });
-          this.logger.debug('Updated existing todo message', { sessionKey, messageTs: existingTodoMessageTs });
-        } catch (error) {
-          this.logger.warn('Failed to update todo message, creating new one', error);
-          // If update fails, create a new message
-          await this.createNewTodoMessage(todoList, channel, threadTs, sessionKey, say);
-        }
-      } else {
-        // Create new todo message
-        await this.createNewTodoMessage(todoList, channel, threadTs, sessionKey, say);
-      }
-
-      // Send status change notification if there are meaningful changes
-      const statusChange = this.todoManager.getStatusChange(oldTodos, newTodos);
-      if (statusChange) {
-        await say({
-          text: `🔄 *Task Update:*\n${statusChange}`,
-          thread_ts: threadTs,
-        });
-      }
-
-      // Update reaction based on overall progress
-      await this.updateTaskProgressReaction(sessionKey, newTodos);
-    }
-  }
-
-  private async createNewTodoMessage(
-    todoList: string, 
-    channel: string, 
-    threadTs: string, 
-    sessionKey: string, 
-    say: any
-  ): Promise<void> {
-    const result = await say({
-      text: todoList,
-      thread_ts: threadTs,
-    });
-    
-    if (result?.ts) {
-      this.todoMessages.set(sessionKey, result.ts);
-      this.logger.debug('Created new todo message', { sessionKey, messageTs: result.ts });
-    }
-  }
 
   private async updateMessageReaction(sessionKey: string, emoji: string): Promise<void> {
     const originalMessage = this.originalMessages.get(sessionKey);
@@ -622,26 +738,6 @@ export class SlackHandler {
     }
   }
 
-  private async updateTaskProgressReaction(sessionKey: string, todos: Todo[]): Promise<void> {
-    if (todos.length === 0) {
-      return;
-    }
-
-    const completed = todos.filter(t => t.status === 'completed').length;
-    const inProgress = todos.filter(t => t.status === 'in_progress').length;
-    const total = todos.length;
-
-    let emoji: string;
-    if (completed === total) {
-      emoji = '✅'; // All tasks completed
-    } else if (inProgress > 0) {
-      emoji = '🔄'; // Tasks in progress
-    } else {
-      emoji = '📋'; // Tasks pending
-    }
-
-    await this.updateMessageReaction(sessionKey, emoji);
-  }
 
   private isMcpInfoCommand(text: string): boolean {
     return /^(mcp|servers?)(\s+(info|list|status))?(\?)?$/i.test(text.trim());
@@ -672,10 +768,17 @@ export class SlackHandler {
       });
 
       const channelName = (channelInfo.channel as any)?.name || 'this channel';
-      
+
       let welcomeMessage = `👋 Hi! I'm Claude Code, your AI coding assistant.\n\n`;
-      welcomeMessage += `To get started, I need to know the default working directory for #${channelName}.\n\n`;
-      
+
+      // If there's a default workspace, mention it
+      if (config.defaultWorkspace) {
+        welcomeMessage += `I'm ready to help! I'm using the default workspace: \`${config.defaultWorkspace}\`\n\n`;
+        welcomeMessage += `You can override this for #${channelName} by setting a channel-specific working directory:\n`;
+      } else {
+        welcomeMessage += `To get started, I need to know the default working directory for #${channelName}.\n\n`;
+      }
+
       if (config.baseDirectory) {
         welcomeMessage += `You can use:\n`;
         welcomeMessage += `• \`cwd project-name\` (relative to base directory: \`${config.baseDirectory}\`)\n`;
@@ -684,8 +787,10 @@ export class SlackHandler {
         welcomeMessage += `Please set it using:\n`;
         welcomeMessage += `• \`cwd /path/to/project\` or \`set directory /path/to/project\`\n\n`;
       }
-      
-      welcomeMessage += `This will be the default working directory for this channel. `;
+
+      if (!config.defaultWorkspace) {
+        welcomeMessage += `This will be the default working directory for this channel. `;
+      }
       welcomeMessage += `You can always override it for specific threads by mentioning me with a different \`cwd\` command.\n\n`;
       welcomeMessage += `Once set, you can ask me to help with code reviews, file analysis, debugging, and more!`;
 
@@ -713,30 +818,41 @@ export class SlackHandler {
   }
 
   setupEventHandlers() {
-    // Handle direct messages
+    // Handle direct messages (always respond in DMs)
     this.app.message(async ({ message, say }) => {
       if (message.subtype === undefined && 'user' in message) {
         this.logger.info('Handling direct message event');
-        await this.handleMessage(message as MessageEvent, say);
+        await this.handleMessage(message as MessageEvent, say, true); // DMs treated as mentions
       }
     });
 
-    // Handle app mentions
+    // Handle app mentions (explicit mentions)
     this.app.event('app_mention', async ({ event, say }) => {
       this.logger.info('Handling app mention event');
       const text = event.text.replace(/<@[^>]+>/g, '').trim();
       await this.handleMessage({
         ...event,
         text,
-      } as MessageEvent, say);
+      } as MessageEvent, say, true); // isMention = true
     });
 
-    // Handle file uploads in threads
+    // Handle file uploads in threads (only if bot is mentioned)
     this.app.event('message', async ({ event, say }) => {
       // Only handle file uploads that are not from bots and have files
       if (event.subtype === 'file_share' && 'user' in event && event.files) {
-        this.logger.info('Handling file upload event');
-        await this.handleMessage(event as MessageEvent, say);
+        const botUserId = await this.getBotUserId();
+        const isMentioned = event.text?.includes(`<@${botUserId}>`) || false;
+
+        // Only respond if mentioned or in DM
+        const isDM = event.channel_type === 'im';
+        if (isMentioned || isDM) {
+          this.logger.info('Handling file upload event', { isMentioned, isDM });
+          await this.handleMessage(event as MessageEvent, say, isMentioned || isDM);
+        } else {
+          this.logger.debug('Ignoring file upload - bot not mentioned', {
+            channel: event.channel
+          });
+        }
       }
     });
 
@@ -754,9 +870,9 @@ export class SlackHandler {
       await ack();
       const approvalId = (body as any).actions[0].value;
       this.logger.info('Tool approval granted', { approvalId });
-      
-      permissionServer.resolveApproval(approvalId, true);
-      
+
+      this.permissionHandler.resolveApproval(approvalId, true);
+
       await respond({
         response_type: 'ephemeral',
         text: '✅ Tool execution approved'
@@ -768,9 +884,9 @@ export class SlackHandler {
       await ack();
       const approvalId = (body as any).actions[0].value;
       this.logger.info('Tool approval denied', { approvalId });
-      
-      permissionServer.resolveApproval(approvalId, false);
-      
+
+      this.permissionHandler.resolveApproval(approvalId, false);
+
       await respond({
         response_type: 'ephemeral',
         text: '❌ Tool execution denied'

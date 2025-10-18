@@ -1,7 +1,14 @@
-import { query, type SDKMessage } from '@anthropic-ai/claude-code';
+import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { ConversationSession } from './types';
 import { Logger } from './logger';
 import { McpManager, McpServerConfig } from './mcp-manager';
+import { config } from './config';
+import * as path from 'path';
+import { fileURLToPath } from 'url';
+import { dirname } from 'path';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 export class ClaudeHandler {
   private sessions: Map<string, ConversationSession> = new Map();
@@ -37,17 +44,25 @@ export class ClaudeHandler {
     session?: ConversationSession,
     abortController?: AbortController,
     workingDirectory?: string,
-    slackContext?: { channel: string; threadTs?: string; user: string }
+    slackContext?: { channel: string; threadTs?: string; user: string },
+    canUseTool?: (toolName: string, input: any) => Promise<{ behavior: 'allow' | 'deny' | 'ask'; message?: string }>
   ): AsyncGenerator<SDKMessage, void, unknown> {
     const options: any = {
       outputFormat: 'stream-json',
       permissionMode: slackContext ? 'default' : 'bypassPermissions',
+      // Enable settings sources for CLAUDE.md and other project settings
+      // Let project settings control the system prompt instead of hardcoding
+      settingSources: ['project', 'local'],
+      // Abort controller is now part of options
+      abortController: abortController || new AbortController(),
+      // Set the model to use
+      model: config.claude.model,
     };
 
-    // Add permission prompt tool if we have Slack context
-    if (slackContext) {
-      options.permissionPromptToolName = 'mcp__permission-prompt__permission_prompt';
-      this.logger.debug('Added permission prompt tool for Slack integration', slackContext);
+    // Add canUseTool callback if provided
+    if (canUseTool) {
+      options.canUseTool = canUseTool;
+      this.logger.debug('Added canUseTool callback for permission handling', slackContext);
     }
 
     if (workingDirectory) {
@@ -56,50 +71,34 @@ export class ClaudeHandler {
 
     // Add MCP server configuration if available
     const mcpServers = this.mcpManager.getServerConfiguration();
-    
-    // Add permission prompt server if we have Slack context
-    if (slackContext) {
-      const permissionServer = {
-        'permission-prompt': {
-          command: 'npx',
-          args: ['tsx', '/Users/marcelpociot/Experiments/claude-code-slack/src/permission-mcp-server.ts'],
-          env: {
-            SLACK_BOT_TOKEN: process.env.SLACK_BOT_TOKEN,
-            SLACK_CONTEXT: JSON.stringify(slackContext)
-          }
-        }
-      };
-      
-      if (mcpServers) {
-        options.mcpServers = { ...mcpServers, ...permissionServer };
-      } else {
-        options.mcpServers = permissionServer;
-      }
-    } else if (mcpServers && Object.keys(mcpServers).length > 0) {
+
+    if (mcpServers && Object.keys(mcpServers).length > 0) {
       options.mcpServers = mcpServers;
-    }
-    
-    if (options.mcpServers && Object.keys(options.mcpServers).length > 0) {
-      // Allow all MCP tools by default, plus permission prompt tool
+
+      // Allow all MCP tools by default
       const defaultMcpTools = this.mcpManager.getDefaultAllowedTools();
-      if (slackContext) {
-        defaultMcpTools.push('mcp__permission-prompt');
-      }
       if (defaultMcpTools.length > 0) {
         options.allowedTools = defaultMcpTools;
       }
-      
+
       this.logger.debug('Added MCP configuration to options', {
         serverCount: Object.keys(options.mcpServers).length,
         servers: Object.keys(options.mcpServers),
         allowedTools: defaultMcpTools,
-        hasSlackContext: !!slackContext,
       });
     }
 
     if (session?.sessionId) {
       options.resume = session.sessionId;
       this.logger.debug('Resuming session', { sessionId: session.sessionId });
+    } else if (session?.parentSessionId) {
+      // Fork from parent session - allows exploring alternatives without modifying original
+      options.resume = session.parentSessionId;
+      options.forkSession = true;
+      this.logger.info('Forking session from parent', {
+        parentSessionId: session.parentSessionId,
+        threadTs: session.threadTs,
+      });
     } else {
       this.logger.debug('Starting new Claude conversation');
     }
@@ -109,13 +108,12 @@ export class ClaudeHandler {
     try {
       for await (const message of query({
         prompt,
-        abortController: abortController || new AbortController(),
         options,
       })) {
         if (message.type === 'system' && message.subtype === 'init') {
           if (session) {
             session.sessionId = message.session_id;
-            this.logger.info('Session initialized', { 
+            this.logger.info('Session initialized', {
               sessionId: message.session_id,
               model: (message as any).model,
               tools: (message as any).tools?.length || 0,
@@ -124,8 +122,24 @@ export class ClaudeHandler {
         }
         yield message;
       }
-    } catch (error) {
+    } catch (error: any) {
       this.logger.error('Error in Claude query', error);
+
+      // Enhance error message if it's a process exit error
+      if (error.message?.includes('Claude Agent process exited') || error.message?.includes('Claude Code process exited')) {
+        const enhancedError = new Error(
+          `Claude Agent process failed to start. This could be due to:\n` +
+          `1. Invalid or inaccessible working directory: ${workingDirectory || 'none'}\n` +
+          `2. Missing ANTHROPIC_API_KEY environment variable\n` +
+          `3. Network connectivity issues\n` +
+          `4. Invalid MCP server configuration\n\n` +
+          `Original error: ${error.message}\n\n` +
+          `Tip: Set DEBUG=true in your environment to see detailed error logs.`
+        );
+        enhancedError.stack = error.stack;
+        throw enhancedError;
+      }
+
       throw error;
     }
   }
